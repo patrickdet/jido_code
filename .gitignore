@@ -52,3 +52,6 @@ npm-debug.log
 .env.local
 .env.*.local
 
+# Personal Fly.io deployment configs
+fly.local.toml
+

@@ -37,11 +37,9 @@ defmodule AgentJido.Application do
     :ok
   end
 
-  defp forge_dev_children do
-    if Mix.env() in [:dev, :test] do
-      [{AgentJido.Forge.SpriteClient.Fake, []}]
-    else
-      []
-    end
+  if Mix.env() in [:dev, :test] do
+    defp forge_dev_children, do: [{AgentJido.Forge.SpriteClient.Fake, []}]
+  else
+    defp forge_dev_children, do: []
   end
 end

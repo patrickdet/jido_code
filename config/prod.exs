@@ -12,6 +12,7 @@ config :agent_jido, AgentJidoWeb.Endpoint, cache_static_manifest: "priv/static/c
 # Note `:force_ssl` is required to be set at compile-time.
 config :agent_jido, AgentJidoWeb.Endpoint,
   force_ssl: [
+    hsts: true,
     rewrite_on: [:x_forwarded_proto],
     exclude: [hosts: ["localhost", "127.0.0.1"], paths: ["/status"]]
   ]

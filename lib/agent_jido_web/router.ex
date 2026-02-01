@@ -42,6 +42,9 @@ defmodule AgentJidoWeb.Router do
 
       live "/folio", FolioLive, :index
 
+      live "/roadmap", Roadmap.IndexLive, :index
+      live "/roadmap/:id", Roadmap.ShowLive, :show
+
       live "/demos/chat", Demos.ChatLive, :index
     end
 
