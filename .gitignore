@@ -55,3 +55,7 @@ npm-debug.log
 # Personal Fly.io deployment configs
 fly.local.toml
 
+# Local dev config overrides
+config/dev.exs.local
+config/test.exs.local
+

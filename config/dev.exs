@@ -91,3 +91,8 @@ config :phoenix_live_view,
 
 # Disable swoosh api client as it is only required for production adapters.
 config :swoosh, :api_client, false
+
+# Import local dev overrides (gitignored)
+if File.exists?(Path.expand("dev.exs.local", __DIR__)) do
+  import_config "dev.exs.local"
+end
