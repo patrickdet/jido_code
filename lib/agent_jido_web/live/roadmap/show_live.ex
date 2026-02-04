@@ -28,7 +28,9 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
          |> assign(:editing, false)
          |> assign(:edit_title, item.title || "")
          |> assign(:edit_summary, item.summary || "")
+         |> assign(:edit_criteria, criteria_texts(item))
          |> assign(:forge_status, load_forge_status(item))
+         |> assign(:session_output, load_session_output(item))
          |> stream(:forge_output, [])}
 
       {:error, _} ->
@@ -52,25 +54,56 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
     {:noreply, assign(socket, :editing, !socket.assigns.editing)}
   end
 
-  def handle_event("save_edits", %{"title" => title, "summary" => summary}, socket) do
-    case Pipeline.approve(socket.assigns.item.id, %{title: title, summary: summary}) do
+  def handle_event("save_edits", params, socket) do
+    criteria =
+      (params["criteria"] || %{})
+      |> Enum.sort_by(fn {k, _v} -> String.to_integer(k) end)
+      |> Enum.map(fn {_k, text} -> text end)
+      |> Enum.reject(&(String.trim(&1) == ""))
+      |> Enum.map(fn text -> %{"text" => String.trim(text), "checked" => false} end)
+
+    edits = %{
+      title: params["title"],
+      summary: params["summary"],
+      acceptance_criteria: criteria
+    }
+
+    case Pipeline.approve(socket.assigns.item.id, edits) do
       {:ok, item} ->
         {:noreply,
          socket
          |> assign(:item, item)
          |> assign(:editing, false)
          |> assign(:edit_title, item.title || "")
-         |> assign(:edit_summary, item.summary || "")}
+         |> assign(:edit_summary, item.summary || "")
+         |> assign(:edit_criteria, criteria_texts(item))}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, "Save failed: #{inspect(reason)}")}
     end
   end
 
+  def handle_event("add_criterion", _, socket) do
+    {:noreply, assign(socket, :edit_criteria, socket.assigns.edit_criteria ++ [""])}
+  end
+
+  def handle_event("remove_criterion", %{"index" => index_str}, socket) do
+    index = String.to_integer(index_str)
+    criteria = List.delete_at(socket.assigns.edit_criteria, index)
+    {:noreply, assign(socket, :edit_criteria, criteria)}
+  end
+
   def handle_event("approve", _, socket) do
     case Pipeline.approve(socket.assigns.item.id) do
       {:ok, item} -> {:noreply, assign(socket, :item, item)}
       {:error, reason} -> {:noreply, put_flash(socket, :error, "Approve failed: #{inspect(reason)}")}
+    end
+  end
+
+  def handle_event("unapprove", _, socket) do
+    case Pipeline.unapprove(socket.assigns.item.id) do
+      {:ok, item} -> {:noreply, assign(socket, :item, item)}
+      {:error, reason} -> {:noreply, put_flash(socket, :error, "Unapprove failed: #{inspect(reason)}")}
     end
   end
 
@@ -204,6 +237,22 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
                   <label class="label text-sm font-semibold">Summary</label>
                   <textarea name="summary" rows="4" class="textarea textarea-bordered w-full">{@edit_summary}</textarea>
                 </div>
+                <div>
+                  <label class="label text-sm font-semibold">Acceptance Criteria</label>
+                  <div class="space-y-2">
+                    <div :for={{criterion, index} <- Enum.with_index(@edit_criteria)} class="flex gap-2 items-center">
+                      <input
+                        type="text"
+                        name={"criteria[#{index}]"}
+                        value={criterion}
+                        class="input input-bordered input-sm flex-1"
+                        placeholder="Criterion..."
+                      />
+                      <button type="button" phx-click="remove_criterion" phx-value-index={index} class="btn btn-ghost btn-xs text-error">✕</button>
+                    </div>
+                  </div>
+                  <button type="button" phx-click="add_criterion" class="btn btn-ghost btn-xs mt-2">+ Add criterion</button>
+                </div>
                 <div class="flex gap-2">
                   <button type="submit" class="btn btn-primary btn-sm">Save</button>
                   <button type="button" phx-click="toggle_edit" class="btn btn-ghost btn-sm">Cancel</button>
@@ -226,7 +275,17 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
               />
             </div>
 
-            <%!-- Forge Session Output --%>
+            <%!-- Session Output (persisted, for verifying/done) --%>
+            <div :if={@item.stage in [:verifying, :done] && @session_output} class="bg-base-300 rounded-lg overflow-hidden">
+              <div class="px-4 py-2 bg-base-200 border-b border-base-100">
+                <span class="font-bold text-sm">Session Output</span>
+              </div>
+              <div class="h-80 overflow-y-auto p-4 font-mono text-sm bg-neutral text-neutral-content whitespace-pre-wrap">
+                {@session_output}
+              </div>
+            </div>
+
+            <%!-- Forge Session Output (live stream, for in_progress) --%>
             <div :if={@item.stage == :in_progress && @item.forge_session_id} class="bg-base-300 rounded-lg overflow-hidden">
               <div class="px-4 py-2 bg-base-200 border-b border-base-100 flex justify-between items-center">
                 <span class="font-bold text-sm">Forge Session: {@item.forge_session_id}</span>
@@ -281,8 +340,12 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
           <button phx-click="expand" class="btn btn-primary btn-sm">Expand</button>
         <% :ready -> %>
           <button :if={!@editing} phx-click="toggle_edit" class="btn btn-ghost btn-sm">Edit</button>
-          <button phx-click="approve" class="btn btn-success btn-sm">Approve</button>
-          <button phx-click="start_implementation" class="btn btn-primary btn-sm">Start</button>
+          <%= if @item.approved_at do %>
+            <button phx-click="unapprove" class="btn btn-outline btn-error btn-sm">Reject</button>
+          <% else %>
+            <button phx-click="approve" class="btn btn-success btn-sm">Approve</button>
+          <% end %>
+          <button phx-click="start_implementation" data-confirm={unless @item.approved_at, do: "This item hasn't been approved yet. Start implementation anyway?"} class="btn btn-primary btn-sm">Start</button>
         <% :in_progress -> %>
           <button phx-click="begin_verification" class="btn btn-secondary btn-sm">Verify</button>
         <% :verifying -> %>
@@ -297,10 +360,28 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
   defp reload_item(socket) do
     case Ash.get(RoadmapItem, socket.assigns.item.id, domain: Roadmap) do
       {:ok, item} ->
-        assign(socket, :item, item)
+        socket
+        |> assign(:item, item)
+        |> assign(:session_output, load_session_output(item))
 
       {:error, _} ->
         socket
+    end
+  end
+
+  defp load_session_output(%{forge_session_id: nil}), do: nil
+  defp load_session_output(%{stage: stage}) when stage not in [:verifying, :done], do: nil
+
+  defp load_session_output(%{forge_session_id: session_id}) do
+    alias AgentJido.Forge.Resources.Session, as: ForgeSession
+    require Ash.Query
+
+    ForgeSession
+    |> Ash.Query.filter(name == ^session_id)
+    |> Ash.read_one(domain: AgentJido.Forge.Domain)
+    |> case do
+      {:ok, %{output_buffer: output}} when is_binary(output) and output != "" -> output
+      _ -> nil
     end
   end
 
@@ -325,4 +406,9 @@ defmodule AgentJidoWeb.Roadmap.ShowLive do
   end
 
   defp format_dt(_), do: "-"
+
+  defp criteria_texts(item) do
+    (item.acceptance_criteria || [])
+    |> Enum.map(fn c -> c["text"] || "" end)
+  end
 end

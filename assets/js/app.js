@@ -24,6 +24,44 @@ import { hooks as colocatedHooks } from "phoenix-colocated/agent_jido";
 import topbar from "../vendor/topbar";
 import MishkaComponents from "../vendor/mishka_components.js";
 import { createLiveToastHook } from "../../deps/live_toast/assets/js/live_toast";
+const KanbanDrop = {
+  mounted() {
+    const stage = this.el.dataset.stage;
+
+    this.el.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      this.el.classList.add("bg-primary/10");
+    });
+
+    this.el.addEventListener("dragleave", () => {
+      this.el.classList.remove("bg-primary/10");
+    });
+
+    this.el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      this.el.classList.remove("bg-primary/10");
+      const itemId = e.dataTransfer.getData("text/plain");
+      if (itemId) {
+        this.pushEvent("move_to_stage", { id: itemId, stage: stage });
+      }
+    });
+  },
+};
+
+const KanbanDrag = {
+  mounted() {
+    this.el.addEventListener("dragstart", (e) => {
+      e.dataTransfer.setData("text/plain", this.el.dataset.itemId);
+      e.dataTransfer.effectAllowed = "move";
+      this.el.classList.add("opacity-40");
+    });
+
+    this.el.addEventListener("dragend", () => {
+      this.el.classList.remove("opacity-40");
+    });
+  },
+};
+
 const csrfToken = document
   .querySelector("meta[name='csrf-token']")
   .getAttribute("content");
@@ -36,6 +74,8 @@ const liveSocket = new LiveSocket("/live", Socket, {
     ...colocatedHooks,
     ...MishkaComponents,
     LiveToast: createLiveToastHook(),
+    KanbanDrop,
+    KanbanDrag,
   },
 });
 // Show progress bar on live navigation and form submits

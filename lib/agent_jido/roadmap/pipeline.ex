@@ -6,18 +6,33 @@ defmodule AgentJido.Roadmap.Pipeline do
   """
 
   alias AgentJido.Roadmap
-  alias AgentJido.Roadmap.{RoadmapItem, PubSub, RoadmapAgent}
+  alias AgentJido.Roadmap.{RoadmapItem, PubSub, RoadmapAgent, VerificationAgent}
   alias AgentJido.Forge
+  alias AgentJido.Forge.Resources.Session, as: ForgeSession
 
   require Ash.Query
+  require Logger
 
   @doc """
   Captures a new idea into the inbox.
+
+  Options:
+    - `auto_pipeline: true` — automatically runs the full pipeline
+      (expand → approve → start implementation → verify → complete)
   """
-  def capture(raw_idea) do
-    case Ash.create(RoadmapItem, %{raw_idea: raw_idea}, action: :capture, domain: Roadmap) do
+  def capture(raw_idea, opts \\ []) do
+    auto = Keyword.get(opts, :auto_pipeline, false)
+    attrs = if auto, do: %{raw_idea: raw_idea, metadata: %{"auto_pipeline" => true}}, else: %{raw_idea: raw_idea}
+
+    case Ash.create(RoadmapItem, attrs, action: :capture, domain: Roadmap) do
       {:ok, item} ->
         PubSub.broadcast_board({:item_created, item})
+        generate_title_async(item)
+
+        if auto do
+          expand(item.id)
+        end
+
         {:ok, item}
 
       {:error, reason} ->
@@ -41,6 +56,10 @@ defmodule AgentJido.Roadmap.Pipeline do
           {:ok, expanded_item} ->
             PubSub.broadcast_board({:item_updated, expanded_item})
             PubSub.broadcast_item(expanded_item.id, {:stage_changed, :ready})
+
+            if expanded_item.metadata["auto_pipeline"] do
+              auto_advance(expanded_item.id)
+            end
 
           {:error, _reason} ->
             # Revert to inbox on failure
@@ -66,6 +85,18 @@ defmodule AgentJido.Roadmap.Pipeline do
          {:ok, item} <- Ash.update(item, edits, action: :approve, domain: Roadmap) do
       PubSub.broadcast_board({:item_updated, item})
       PubSub.broadcast_item(item.id, {:approved, item})
+      {:ok, item}
+    end
+  end
+
+  @doc """
+  Revokes approval of a ready item, clearing approved_at.
+  """
+  def unapprove(item_id) do
+    with {:ok, item} <- load_item(item_id),
+         :ok <- validate_stage(item, :ready),
+         {:ok, item} <- Ash.update(item, %{}, action: :unapprove, domain: Roadmap) do
+      PubSub.broadcast_board({:item_updated, item})
       {:ok, item}
     end
   end
@@ -131,6 +162,110 @@ defmodule AgentJido.Roadmap.Pipeline do
   end
 
   @doc """
+  Moves an item to an arbitrary stage. Used for manual drag-and-drop reordering.
+  """
+  def move_to_stage(item_id, stage) when stage in [:inbox, :expanding, :ready, :in_progress, :verifying, :done] do
+    with {:ok, item} <- load_item(item_id),
+         {:ok, item} <-
+           Ash.update(item, %{stage: stage},
+             action: :move_to_stage,
+             domain: Roadmap
+           ) do
+      PubSub.broadcast_board({:item_updated, item})
+      PubSub.broadcast_item(item.id, {:stage_changed, stage})
+      {:ok, item}
+    end
+  end
+
+  def move_to_stage(_item_id, _stage), do: {:error, :invalid_stage}
+
+  @doc """
+  Deletes a roadmap item at any stage.
+  """
+  def delete(item_id) do
+    with {:ok, item} <- load_item(item_id),
+         {:ok, _} <- Ash.destroy(item, domain: Roadmap, return_destroyed?: true) do
+      PubSub.broadcast_board({:item_deleted, item})
+      :ok
+    end
+  end
+
+  @doc """
+  Toggles the paused state of an item. Paused items won't be picked up
+  for expansion, implementation, or verification.
+  """
+  def toggle_pause(item_id) do
+    with {:ok, item} <- load_item(item_id) do
+      paused = item.metadata["paused"] == true
+      new_metadata = Map.put(item.metadata || %{}, "paused", !paused)
+
+      case Ash.update(item, %{metadata: new_metadata},
+             action: :update_metadata,
+             domain: Roadmap
+           ) do
+        {:ok, item} ->
+          PubSub.broadcast_board({:item_updated, item})
+          PubSub.broadcast_item(item.id, {:paused_toggled, !paused})
+          {:ok, item}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc """
+  Runs automated verification of a roadmap item using LLM evaluation.
+
+  Retrieves the Forge session output, evaluates each acceptance criterion,
+  auto-toggles passing criteria, and either completes the item or leaves
+  it in :verifying for human review.
+
+  Returns `{:ok, :completed}` if all criteria pass, `{:ok, :needs_review}`
+  if some fail, or `{:error, reason}` on failure.
+  """
+  def verify_with_agent(item_id) do
+    with {:ok, item} <- load_item(item_id),
+         {:ok, item} <- transition_to_verifying(item),
+         {:ok, output} <- fetch_session_output(item.forge_session_id),
+         {:ok, results} <- VerificationAgent.verify(item.acceptance_criteria, output) do
+      apply_verification_results(item, results)
+    else
+      {:error, :empty_output} ->
+        Logger.warning("No session output for item #{item_id}, leaving in verifying")
+        {:ok, :needs_review}
+
+      {:error, reason} ->
+        Logger.warning("Verification failed for item #{item_id}: #{inspect(reason)}")
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Rejects a failed item, moving it back to :ready for re-implementation.
+  """
+  def reject(item_id) do
+    with {:ok, item} <- load_item(item_id),
+         :ok <- validate_stage(item, :verifying),
+         {:ok, item} <-
+           Ash.update(item, %{forge_session_id: nil},
+             action: :complete_expansion,
+             domain: Roadmap
+           ) do
+      PubSub.broadcast_board({:item_updated, item})
+      PubSub.broadcast_item(item.id, {:stage_changed, :ready})
+      {:ok, item}
+    end
+  end
+
+  @doc """
+  Loads a single roadmap item by ID.
+  """
+  def get_item(id) do
+    load_item(id)
+  end
+
+  @doc """
   Loads all items grouped by stage for the kanban board.
   """
   def load_board do
@@ -155,6 +290,16 @@ defmodule AgentJido.Roadmap.Pipeline do
   end
 
   # Private helpers
+
+  defp auto_advance(item_id) do
+    with {:ok, item} <- approve(item_id),
+         {:ok, _item} <- start_implementation(item.id) do
+      Logger.info("Auto-pipeline: item #{item_id} advanced to in_progress")
+    else
+      {:error, reason} ->
+        Logger.warning("Auto-pipeline: failed to advance item #{item_id}: #{inspect(reason)}")
+    end
+  end
 
   defp load_item(id) do
     case Ash.get(RoadmapItem, id, domain: Roadmap) do
@@ -225,6 +370,103 @@ defmodule AgentJido.Roadmap.Pipeline do
       {:ok, _pid} -> {:ok, session_id}
       {:error, reason} -> {:error, {:forge_start_failed, reason}}
     end
+  end
+
+  defp transition_to_verifying(item) do
+    case item.stage do
+      :in_progress -> begin_verification(item.id)
+      :verifying -> {:ok, item}
+      other -> {:error, {:invalid_stage, expected: :in_progress, actual: other}}
+    end
+  end
+
+  defp fetch_session_output(nil), do: {:error, :no_session}
+
+  defp fetch_session_output(session_id) do
+    ForgeSession
+    |> Ash.Query.filter(name == ^session_id)
+    |> Ash.read_one(domain: AgentJido.Forge.Domain)
+    |> case do
+      {:ok, %{output_buffer: output}} when is_binary(output) and output != "" ->
+        {:ok, output}
+
+      {:ok, _} ->
+        {:error, :empty_output}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp apply_verification_results(item, results) do
+    # Toggle all passing criteria
+    passing = Enum.filter(results, & &1.passed)
+
+    Enum.each(passing, fn %{index: idx} ->
+      # Only toggle if not already checked
+      criterion = Enum.at(item.acceptance_criteria, idx)
+
+      if criterion && criterion["checked"] != true do
+        toggle_criterion(item.id, idx)
+      end
+    end)
+
+    failing = Enum.reject(results, & &1.passed)
+
+    if Enum.empty?(failing) do
+      # All criteria passed — complete the item
+      complete(item.id)
+      {:ok, :completed}
+    else
+      # Some criteria failed — leave in verifying, broadcast reasoning
+      reasons =
+        Enum.map(failing, fn %{index: idx, reasoning: reason} ->
+          criterion = Enum.at(item.acceptance_criteria, idx)
+          %{criterion: criterion["text"], index: idx, reasoning: reason}
+        end)
+
+      PubSub.broadcast_item(item.id, {:verification_incomplete, reasons})
+
+      Logger.info(
+        "Item #{item.id} verification incomplete: #{length(failing)}/#{length(results)} criteria failed"
+      )
+
+      {:ok, :needs_review}
+    end
+  end
+
+  defp generate_title_async(item) do
+    Task.start(fn ->
+      model = Application.get_env(:agent_jido, :roadmap_model, "anthropic:claude-haiku-4-5")
+
+      messages = [
+        %{role: "user", content: """
+        Your task: summarize the following idea into a short title for a kanban card.
+
+        Rules:
+        - Output ONLY the title, no explanation, no code, no markdown
+        - Maximum 8 words
+        - Do NOT implement the idea, just title it
+        - Example input: "add a button that lets users export data to CSV"
+        - Example output: Export Data to CSV Button
+
+        Idea: #{item.raw_idea}
+
+        Title:
+        """}
+      ]
+
+      with {:ok, response} <- ReqLLM.generate_text(model, messages, max_tokens: 30),
+           text when is_binary(text) <- ReqLLM.Response.text(response),
+           title <- text |> String.split("\n") |> List.first() |> String.trim() |> String.trim("\""),
+           true <- String.length(title) > 0 and String.length(title) < 80,
+           {:ok, updated} <- Ash.update(item, %{title: title}, action: :set_title, domain: Roadmap) do
+        PubSub.broadcast_board({:item_updated, updated})
+      else
+        error ->
+          Logger.debug("Title generation skipped: #{inspect(error)}")
+      end
+    end)
   end
 
   defp build_implementation_prompt(item) do

@@ -17,12 +17,17 @@ defmodule AgentJidoWeb.Roadmap.Components do
     assigns = assign(assigns, label: stage_label(assigns.stage), color: stage_color(assigns.stage))
 
     ~H"""
-    <div class="flex-1 min-w-[220px] max-w-[280px]">
+    <div class="min-w-0">
       <div class={"rounded-t-lg px-3 py-2 text-sm font-semibold #{@color}"}>
         {@label}
         <span class="opacity-60 ml-1">({length(@items)})</span>
       </div>
-      <div class="bg-base-200 rounded-b-lg p-2 space-y-2 min-h-[200px]">
+      <div
+        id={"drop-#{@stage}"}
+        phx-hook="KanbanDrop"
+        data-stage={@stage}
+        class="bg-base-200 rounded-b-lg p-2 space-y-2 min-h-[200px] transition-colors"
+      >
         {render_slot(@inner_block)}
       </div>
     </div>

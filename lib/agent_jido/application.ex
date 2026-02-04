@@ -20,7 +20,8 @@ defmodule AgentJido.Application do
         {Registry, keys: :unique, name: AgentJido.Forge.SessionRegistry},
         {DynamicSupervisor, name: AgentJido.Forge.SpriteSupervisor, strategy: :one_for_one},
         {DynamicSupervisor, name: AgentJido.Forge.ExecSessionSupervisor, strategy: :one_for_one},
-        AgentJido.Forge.Manager
+        AgentJido.Forge.Manager,
+        AgentJido.Roadmap.VerificationListener
       ] ++ forge_dev_children()
 
     # See https://hexdocs.pm/elixir/Supervisor.html

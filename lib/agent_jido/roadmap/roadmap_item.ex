@@ -13,8 +13,12 @@ defmodule AgentJido.Roadmap.RoadmapItem do
     defaults [:read, :destroy]
 
     create :capture do
-      accept [:raw_idea]
+      accept [:raw_idea, :metadata]
       change set_attribute(:stage, :inbox)
+    end
+
+    update :set_title do
+      accept [:title]
     end
 
     update :begin_expansion do
@@ -31,6 +35,11 @@ defmodule AgentJido.Roadmap.RoadmapItem do
     update :approve do
       accept [:title, :summary, :acceptance_criteria]
       change set_attribute(:approved_at, &DateTime.utc_now/0)
+    end
+
+    update :unapprove do
+      accept []
+      change set_attribute(:approved_at, nil)
     end
 
     update :begin_implementation do
@@ -62,6 +71,14 @@ defmodule AgentJido.Roadmap.RoadmapItem do
 
         Ash.Changeset.change_attribute(changeset, :acceptance_criteria, updated)
       end
+    end
+
+    update :update_metadata do
+      accept [:metadata]
+    end
+
+    update :move_to_stage do
+      accept [:stage]
     end
 
     update :mark_done do
